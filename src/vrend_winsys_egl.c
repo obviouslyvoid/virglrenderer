@@ -698,6 +698,34 @@ void virgl_egl_image_destroy(struct virgl_egl *egl, void *image)
    eglDestroyImageKHR(egl->egl_display, image);
 }
 
+#ifdef __ANDROID__
+void *virgl_egl_image_from_ahb(struct virgl_egl *egl, void *ahb)
+{
+   if (!egl || !ahb)
+      return NULL;
+   typedef EGLClientBuffer (*PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC)(const void *);
+   static PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC get_client_buf = NULL;
+   static bool looked_up = false;
+   if (!looked_up) {
+      get_client_buf = (PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC)
+         eglGetProcAddress("eglGetNativeClientBufferANDROID");
+      looked_up = true;
+   }
+   if (!get_client_buf)
+      return NULL;
+   EGLClientBuffer client_buf = get_client_buf(ahb);
+   if (!client_buf)
+      return NULL;
+   const EGLint attrs[] = {
+      EGL_IMAGE_PRESERVED_KHR, EGL_TRUE,
+      EGL_NONE,
+   };
+   return eglCreateImageKHR(egl->egl_display, EGL_NO_CONTEXT,
+                            0x3140 /* EGL_NATIVE_BUFFER_ANDROID */,
+                            client_buf, attrs);
+}
+#endif
+
 #ifdef ENABLE_MINIGBM_ALLOCATION
 void *virgl_egl_image_from_gbm_bo(struct virgl_egl *egl, struct gbm_bo *bo)
 {

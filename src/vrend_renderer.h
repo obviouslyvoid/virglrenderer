@@ -92,6 +92,11 @@ struct vrend_resource {
    uint64_t mipmap_offsets[VR_MAX_TEXTURE_2D_LEVELS];
    void *gbm_bo, *egl_image;
    void *aux_plane_egl_image[VIRGL_GBM_MAX_PLANES];
+#ifdef __ANDROID__
+   void *ahb;
+   uint32_t ahb_stride;
+   uint32_t ahb_fourcc;
+#endif
 
    uint64_t size;
    GLbitfield buffer_storage_flags;

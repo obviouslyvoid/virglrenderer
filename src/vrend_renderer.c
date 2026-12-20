@@ -7045,19 +7045,93 @@ static void vrend_pipe_resource_detach_iov(struct pipe_resource *pres,
    res->guest_2d_dirty = false;
 }
 
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#include <fcntl.h>
+
+typedef struct {
+   uint32_t width;
+   uint32_t height;
+   uint32_t layers;
+   uint32_t format;
+   uint64_t usage;
+   uint32_t stride;
+   uint32_t rfu0;
+   uint64_t rfu1;
+} vrend_ahb_desc;
+
+typedef struct {
+   int version;
+   int numFds;
+   int numInts;
+   int data[];
+} vrend_native_handle;
+
+typedef int (*pfn_ahb_allocate)(const vrend_ahb_desc *, void **);
+typedef void (*pfn_ahb_release)(void *);
+typedef void (*pfn_ahb_describe)(const void *, vrend_ahb_desc *);
+typedef const vrend_native_handle *(*pfn_ahb_get_native_handle)(const void *);
+
+static struct {
+   bool initialized;
+   bool available;
+   pfn_ahb_allocate allocate;
+   pfn_ahb_release release;
+   pfn_ahb_describe describe;
+   pfn_ahb_get_native_handle get_native_handle;
+} vrend_ahb_api;
+
+static bool vrend_ahb_init_api(void)
+{
+   if (vrend_ahb_api.initialized)
+      return vrend_ahb_api.available;
+   vrend_ahb_api.initialized = true;
+   void *lib = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
+   if (!lib)
+      return false;
+   vrend_ahb_api.allocate = (pfn_ahb_allocate)dlsym(lib, "AHardwareBuffer_allocate");
+   vrend_ahb_api.release = (pfn_ahb_release)dlsym(lib, "AHardwareBuffer_release");
+   vrend_ahb_api.describe = (pfn_ahb_describe)dlsym(lib, "AHardwareBuffer_describe");
+   vrend_ahb_api.get_native_handle = (pfn_ahb_get_native_handle)dlsym(lib, "AHardwareBuffer_getNativeHandle");
+   vrend_ahb_api.available = vrend_ahb_api.allocate && vrend_ahb_api.release &&
+                             vrend_ahb_api.describe && vrend_ahb_api.get_native_handle;
+   return vrend_ahb_api.available;
+}
+
+static int vrend_ahb_dup_fd(void *ahb)
+{
+   if (!ahb || !vrend_ahb_init_api())
+      return -1;
+   const vrend_native_handle *nh = vrend_ahb_api.get_native_handle(ahb);
+   if (!nh || nh->numFds < 1 || nh->data[0] < 0)
+      return -1;
+   return fcntl(nh->data[0], F_DUPFD_CLOEXEC, 0);
+}
+#endif
+
 static enum virgl_resource_fd_type vrend_pipe_resource_export_fd(UNUSED struct pipe_resource *pres,
                                                                  UNUSED int *fd,
                                                                  UNUSED void *data)
 {
-#ifdef ENABLE_MINIGBM_ALLOCATION
    struct vrend_resource *res = (struct vrend_resource *)pres;
-
+#ifdef __ANDROID__
+   if (res->ahb) {
+      int dup_fd = vrend_ahb_dup_fd(res->ahb);
+      if (dup_fd >= 0) {
+         *fd = dup_fd;
+         return VIRGL_RESOURCE_FD_DMABUF;
+      }
+   }
+#endif
+#ifdef ENABLE_MINIGBM_ALLOCATION
    if (res->storage_bits & VREND_STORAGE_GBM_BUFFER) {
       int ret = virgl_gbm_export_fd(gbm->device,
                                     gbm_bo_get_handle(res->gbm_bo).u32, fd);
       if (!ret)
          return VIRGL_RESOURCE_FD_DMABUF;
    }
+#else
+   (void)res;
 #endif
 
    return VIRGL_RESOURCE_FD_INVALID;
@@ -7934,6 +8008,61 @@ static void vrend_resource_gbm_init(struct vrend_resource *gr, uint32_t format)
 
    gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
 
+#elif defined(__ANDROID__) && defined(HAVE_EPOXY_EGL_H)
+   if (egl && (gr->base.bind & VIRGL_BIND_SCANOUT) &&
+       gr->base.target == PIPE_TEXTURE_2D && gr->base.nr_samples == 0 &&
+       gr->base.last_level == 0 && gr->base.depth0 == 1 &&
+       gr->base.array_size == 1 && gr->base.width0 >= 64 && gr->base.height0 >= 64 &&
+       vrend_ahb_init_api()) {
+      uint32_t ahb_fmt = 0;
+      uint32_t fourcc = 0;
+      switch (format) {
+      case VIRGL_FORMAT_B8G8R8X8_UNORM:
+         ahb_fmt = 2; /* AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM */
+         fourcc = 0x34325258; /* DRM_FORMAT_XRGB8888 */
+         break;
+      case VIRGL_FORMAT_R8G8B8X8_UNORM:
+         ahb_fmt = 2; /* AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM */
+         fourcc = 0x34324258; /* DRM_FORMAT_XBGR8888 */
+         break;
+      case VIRGL_FORMAT_B8G8R8A8_UNORM:
+         ahb_fmt = 1; /* AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM */
+         fourcc = 0x34325241; /* DRM_FORMAT_ARGB8888 */
+         break;
+      case VIRGL_FORMAT_R8G8B8A8_UNORM:
+         ahb_fmt = 1; /* AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM */
+         fourcc = 0x34324241; /* DRM_FORMAT_ABGR8888 */
+         break;
+      default:
+         break;
+      }
+      if (ahb_fmt) {
+         vrend_ahb_desc desc = {
+            .width = gr->base.width0,
+            .height = gr->base.height0,
+            .layers = 1,
+            .format = ahb_fmt,
+            /* GPU_SAMPLED_IMAGE | GPU_FRAMEBUFFER | COMPOSER_OVERLAY */
+            .usage = (1ULL << 8) | (1ULL << 9) | (1ULL << 11),
+         };
+         void *ahb = NULL;
+         if (vrend_ahb_api.allocate(&desc, &ahb) == 0 && ahb) {
+            void *img = virgl_egl_image_from_ahb(egl, ahb);
+            if (img) {
+               vrend_ahb_desc actual = { 0 };
+               vrend_ahb_api.describe(ahb, &actual);
+               gr->ahb = ahb;
+               gr->ahb_stride = actual.stride * 4;
+               gr->ahb_fourcc = fourcc;
+               gr->egl_image = img;
+               gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
+               gr->size = (uint64_t)gr->ahb_stride * gr->base.height0;
+            } else {
+               vrend_ahb_api.release(ahb);
+            }
+         }
+      }
+   }
 #else
    (void)format;
    (void)gr;
@@ -8218,6 +8347,13 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
 #ifdef ENABLE_MINIGBM_ALLOCATION
    if (res->gbm_bo)
       gbm_bo_destroy(res->gbm_bo);
+#endif
+#ifdef __ANDROID__
+   if (res->ahb) {
+      if (vrend_ahb_init_api())
+         vrend_ahb_api.release(res->ahb);
+      res->ahb = NULL;
+   }
 #endif
 
    free(res);
@@ -12320,6 +12456,23 @@ int vrend_renderer_export_query(struct pipe_resource *pres,
 {
    struct vrend_resource *res = (struct vrend_resource *)pres;
 
+#ifdef __ANDROID__
+   if (res->ahb) {
+      export_query->out_num_fds = 1;
+      export_query->out_fourcc = res->ahb_fourcc;
+      export_query->out_strides[0] = res->ahb_stride;
+      export_query->out_offsets[0] = 0;
+      export_query->out_modifier = 0;
+      export_query->out_fds[0] = -1;
+      if (export_query->in_export_fds) {
+         int dup_fd = vrend_ahb_dup_fd(res->ahb);
+         if (dup_fd < 0)
+            return -EINVAL;
+         export_query->out_fds[0] = dup_fd;
+      }
+      return 0;
+   }
+#endif
 #ifdef ENABLE_MINIGBM_ALLOCATION
    if (res->gbm_bo)
       return virgl_gbm_export_query(res->gbm_bo, export_query);
