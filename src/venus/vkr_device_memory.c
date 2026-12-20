@@ -5,7 +5,10 @@
 
 #include "vkr_device_memory.h"
 
+#include <inttypes.h>
 #include <math.h>
+
+#include "util/anon_file.h"
 
 #include "venus-protocol/vn_protocol_renderer_transport.h"
 
@@ -312,7 +315,11 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    VkExportMemoryAllocateInfo local_export_info;
    VkImportMemoryMetalHandleInfoEXT local_metal_import;
 
-   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
+   const char *static_bar_env = getenv("CROSVM_PKVM_STATIC_BAR");
+   const bool pkvm_static_bar = static_bar_env && static_bar_env[0] == '1';
+
+   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info &&
+       !(pkvm_static_bar && !export_info)) {
       /* An implementation can support dma_buf import along with opaque fd export/import.
        * If the client driver is using external memory and requesting dma_buf, without
        * dma_buf fd export support, we must use gbm bo import path instead of forcing
@@ -416,6 +423,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
 
    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
    if (!mem) {
+      vkr_log("vkAllocateMemory failed: ret=%d size=%" PRIu64 " mem_type=%u props=0x%x",
+              args->ret, alloc_info->allocationSize, mem_type_index, property_flags);
       if (local_import_info.fd >= 0)
          close(local_import_info.fd);
       if (gbm_bo)
@@ -735,6 +744,24 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
 
    const bool can_export_dma_buf = mem->valid_fd_types & (1 << VIRGL_RESOURCE_FD_DMABUF);
    const bool can_export_opaque = mem->valid_fd_types & (1 << VIRGL_RESOURCE_FD_OPAQUE);
+   const char *static_bar_env = getenv("CROSVM_PKVM_STATIC_BAR");
+   const bool pkvm_static_bar = static_bar_env && static_bar_env[0] == '1';
+   if (pkvm_static_bar &&
+       !(blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE) &&
+       !can_export_dma_buf && !can_export_opaque) {
+      int fd = os_create_anonymous_file(getpagesize(), "vkr-static-bar");
+      if (fd < 0) {
+         vkr_log("static-bar placeholder shm creation failed (%s)", strerror(errno));
+         return false;
+      }
+      mem->exported = true;
+      *out_blob = (struct virgl_context_blob){
+         .type = VIRGL_RESOURCE_FD_SHM,
+         .u.fd = fd,
+         .map_info = map_info,
+      };
+      return true;
+   }
    enum virgl_resource_fd_type fd_type;
    VkExternalMemoryHandleTypeFlagBits handle_type;
    struct virgl_resource_vulkan_info vulkan_info;
