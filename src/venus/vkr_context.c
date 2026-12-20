@@ -197,12 +197,15 @@ vkr_context_free_resource(struct hash_entry *entry)
 {
    struct vkr_resource *res = entry->data;
    if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
-      /* pool slices go back to the free list; the pool mapping stays */
-      if (!vkr_shm_pool_free(res->u.data, res->size))
+      /* BAR mappings and pool slices are owned by the VMM / pool, never munmapped here */
+      if (!res->is_bar_mapped && !vkr_shm_pool_free(res->u.data, res->size))
          munmap(res->u.data, res->size);
+   } else {
+      if (res->device_mem)
+         vkr_device_memory_clear_bar_mapping(res->device_mem);
+      if (res->u.fd >= 0)
+         close(res->u.fd);
    }
-   else if (res->u.fd >= 0)
-      close(res->u.fd);
    free(res);
 }
 
@@ -240,7 +243,7 @@ vkr_context_import_resource_internal(struct vkr_context *ctx,
 {
    assert(!vkr_context_get_resource(ctx, res_id));
 
-   struct vkr_resource *res = malloc(sizeof(*res));
+   struct vkr_resource *res = calloc(1, sizeof(*res));
    if (!res)
       return false;
 
@@ -550,6 +553,10 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
       return false;
    }
 
+   struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
+   if (res)
+      res->device_mem = mem;
+
    *out_blob = blob;
 
    return true;
@@ -584,6 +591,47 @@ vkr_context_import_resource(struct vkr_context *ctx,
       return vkr_context_import_resource_from_shm(ctx, res_id, size, fd);
 
    return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL);
+}
+
+bool
+vkr_context_set_bar_mapping(struct vkr_context *ctx,
+                            uint32_t res_id,
+                            void *bar_ptr,
+                            uint64_t size)
+{
+   struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
+   if (!res)
+      return false;
+
+   if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
+      /* Zero recycled static-BAR SHM pages before the guest initializes a Venus ring
+       * so head/status never carry stale values from an earlier context. */
+      memset(bar_ptr, 0, (size_t)size);
+      if (!res->is_bar_mapped && res->u.data) {
+         if (!vkr_shm_pool_free(res->u.data, res->size))
+            munmap(res->u.data, res->size);
+      }
+      res->u.data = bar_ptr;
+      res->size = (size_t)size;
+      res->is_bar_mapped = true;
+      return true;
+   }
+
+   if (res->device_mem)
+      return vkr_device_memory_set_bar_mapping(res->device_mem, bar_ptr, size);
+
+   return false;
+}
+
+void
+vkr_context_clear_bar_mapping(struct vkr_context *ctx, uint32_t res_id)
+{
+   struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
+   if (!res)
+      return;
+
+   if (res->device_mem)
+      vkr_device_memory_clear_bar_mapping(res->device_mem);
 }
 
 void

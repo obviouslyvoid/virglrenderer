@@ -4,6 +4,7 @@
  */
 
 #include "vkr_queue.h"
+#include "vkr_device_memory.h"
 
 #include "venus-protocol/vn_protocol_renderer_queue.h"
 
@@ -372,6 +373,7 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
    TRACE_FUNC();
    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
    struct vn_device_proc_table *vk = &queue->device->proc_table;
+   vkr_device_sync_shadow_bar_to_host(queue->device);
 
    vn_replace_vkQueueSubmit_args_handle(args);
 
@@ -413,6 +415,7 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
    TRACE_FUNC();
    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
    struct vn_device_proc_table *vk = &queue->device->proc_table;
+   vkr_device_sync_shadow_bar_to_host(queue->device);
 
    vn_replace_vkQueueSubmit2_args_handle(args);
 

@@ -27,6 +27,10 @@ struct vkr_device {
    mtx_t object_mutex;
    struct list_head objects;
 
+   PFN_vkGetMemoryHostPointerPropertiesEXT get_memory_host_pointer_properties;
+   mtx_t shadow_bar_mutex;
+   struct list_head shadow_bar_mems;
+
    void *mtl_device;
 };
 VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)

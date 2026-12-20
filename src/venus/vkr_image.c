@@ -4,6 +4,7 @@
  */
 
 #include "vkr_image.h"
+#include "vkr_device_memory.h"
 
 #include "vkr_image_gen.h"
 #include "vkr_physical_device.h"
@@ -99,6 +100,9 @@ vkr_dispatch_vkBindImageMemory(UNUSED struct vn_dispatch_context *dispatch,
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
+   struct vkr_device_memory *mem = vkr_device_memory_from_handle(args->memory);
+   if (mem)
+      mem->bound = true;
 
    vn_replace_vkBindImageMemory_args_handle(args);
    args->ret =
@@ -111,6 +115,12 @@ vkr_dispatch_vkBindImageMemory2(UNUSED struct vn_dispatch_context *dispatch,
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
+   for (uint32_t i = 0; i < args->bindInfoCount; i++) {
+      struct vkr_device_memory *mem =
+         vkr_device_memory_from_handle(args->pBindInfos[i].memory);
+      if (mem)
+         mem->bound = true;
+   }
 
    vn_replace_vkBindImageMemory2_args_handle(args);
    args->ret = vk->BindImageMemory2(args->device, args->bindInfoCount, args->pBindInfos);

@@ -396,3 +396,16 @@ vkr_adapter_context_create(uint32_t ctx_id, size_t nlen, const char *name)
 
    return vctx;
 }
+
+int
+vkr_adapter_set_bar_mapping(uint32_t res_id, void *bar_ptr, uint64_t size)
+{
+   return vkr_renderer_set_bar_mapping(res_id, bar_ptr, size) ? 0 : -ENOENT;
+}
+
+int
+vkr_adapter_clear_bar_mapping(uint32_t res_id)
+{
+   vkr_renderer_clear_bar_mapping(res_id);
+   return 0;
+}

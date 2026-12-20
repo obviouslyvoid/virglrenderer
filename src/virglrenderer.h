@@ -394,6 +394,13 @@ VIRGL_EXPORT int virgl_renderer_resource_unmap(uint32_t res_handle);
 VIRGL_EXPORT int virgl_renderer_resource_get_map_ptr(uint32_t res_handle, void **out_map,
                                                     uint64_t *out_size);
 
+/* Bind or clear a static-BAR host mapping (used on pKVM hosts where dynamic KVM
+ * memslots cannot be added/removed after KVM_RUN). The host VA belongs to the VMM's
+ * static PCI BAR memfd and is never munmapped by virglrenderer. */
+VIRGL_EXPORT int virgl_renderer_resource_set_bar_mapping(uint32_t res_handle, void *bar_ptr,
+                                                         uint64_t size);
+VIRGL_EXPORT int virgl_renderer_resource_clear_bar_mapping(uint32_t res_handle);
+
 /* Hand a context the dma-buf covering a guest-allocated blob's pages, before the
  * virgl_renderer_resource_create_blob() that produces it. Takes ownership of fd on success.
  * -ENOTSUP if the context does not implement guest-allocated blobs. */

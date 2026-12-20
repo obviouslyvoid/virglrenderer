@@ -34,6 +34,15 @@ struct vkr_device_memory {
    uint32_t memory_type_index;
 
    bool exported;
+
+   /* Static PCI BAR pKVM mapping state */
+   bool bound;
+   bool is_hostptr_bar;
+   bool is_shadow_bar;
+   void *bar_ptr;
+   uint64_t bar_size;
+   void *host_mapped_ptr;
+   struct list_head shadow_bar_head;
 };
 VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)
 
@@ -42,6 +51,20 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx);
 
 void
 vkr_device_memory_release(struct vkr_device_memory *mem);
+
+bool
+vkr_device_memory_set_bar_mapping(struct vkr_device_memory *mem,
+                                  void *bar_ptr,
+                                  uint64_t size);
+
+void
+vkr_device_memory_clear_bar_mapping(struct vkr_device_memory *mem);
+
+void
+vkr_device_sync_shadow_bar_to_host(struct vkr_device *dev);
+
+void
+vkr_device_sync_shadow_bar_to_guest(struct vkr_device *dev);
 
 bool
 vkr_device_memory_export_blob(struct vkr_device_memory *mem,

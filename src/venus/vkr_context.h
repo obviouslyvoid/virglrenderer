@@ -19,6 +19,8 @@
  * When vkr_context_create_resource or vkr_context_import_resource is called, a
  * vkr_resource is created, and is valid until vkr_context_destroy_resource.
  */
+struct vkr_device_memory;
+
 struct vkr_resource {
    uint32_t res_id;
 
@@ -32,6 +34,10 @@ struct vkr_resource {
    } u;
 
    size_t size;
+
+   /* Static PCI BAR pKVM mapping state */
+   bool is_bar_mapped;
+   struct vkr_device_memory *device_mem;
 };
 
 enum vkr_context_validate_level {
@@ -143,6 +149,15 @@ vkr_context_import_resource(struct vkr_context *ctx,
 
 void
 vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id);
+
+bool
+vkr_context_set_bar_mapping(struct vkr_context *ctx,
+                            uint32_t res_id,
+                            void *bar_ptr,
+                            uint64_t size);
+
+void
+vkr_context_clear_bar_mapping(struct vkr_context *ctx, uint32_t res_id);
 
 static inline struct vkr_resource *
 vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)

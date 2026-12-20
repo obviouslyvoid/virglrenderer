@@ -246,3 +246,24 @@ vkr_renderer_destroy_resource(uint32_t ctx_id, uint32_t res_id)
    if (ctx)
       vkr_context_destroy_resource(ctx, res_id);
 }
+
+bool
+vkr_renderer_set_bar_mapping(uint32_t res_id, void *bar_ptr, uint64_t size)
+{
+   if (!bar_ptr || !size)
+      return false;
+
+   list_for_each_entry (struct vkr_context, ctx, &vkr_state.contexts, head) {
+      if (vkr_context_set_bar_mapping(ctx, res_id, bar_ptr, size))
+         return true;
+   }
+   return false;
+}
+
+void
+vkr_renderer_clear_bar_mapping(uint32_t res_id)
+{
+   list_for_each_entry (struct vkr_context, ctx, &vkr_state.contexts, head) {
+      vkr_context_clear_bar_mapping(ctx, res_id);
+   }
+}

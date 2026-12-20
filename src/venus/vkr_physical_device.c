@@ -236,8 +236,15 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
       physical_dev->gbm_device = vkr_physical_device_get_gbm_device();
 
    physical_dev->udmabuf_dev_fd = -1;
+   const char *disable_udmabuf = getenv("VKR_DISABLE_UDMABUF");
+   const char *static_bar = getenv("CROSVM_PKVM_STATIC_BAR");
+   const bool udmabuf_blocked =
+      (disable_udmabuf && disable_udmabuf[0] == '1') ||
+      (static_bar && static_bar[0] == '1');
    if (VKR_DEBUG(UDMABUF)) {
-      if (physical_dev->EXT_external_memory_dma_buf)
+      if (udmabuf_blocked)
+         vkr_log("refusing udmabuf import (blocked by VKR_DISABLE_UDMABUF / CROSVM_PKVM_STATIC_BAR)");
+      else if (physical_dev->EXT_external_memory_dma_buf)
          physical_dev->udmabuf_dev_fd = vkr_physical_device_get_udmabuf_dev_fd();
       else
          vkr_log("missing VK_EXT_external_memory_dma_buf for udmabuf import!");
@@ -280,6 +287,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
          physical_dev->KHR_external_memory_fd = true;
       else if (!strcmp(props->extensionName, "VK_EXT_external_memory_dma_buf"))
          physical_dev->EXT_external_memory_dma_buf = true;
+      else if (!strcmp(props->extensionName, "VK_EXT_external_memory_host"))
+         physical_dev->EXT_external_memory_host = true;
       else if (!strcmp(props->extensionName, "VK_KHR_external_fence_fd"))
          physical_dev->KHR_external_fence_fd = true;
       else if (!strcmp(props->extensionName, "VK_EXT_external_memory_metal"))

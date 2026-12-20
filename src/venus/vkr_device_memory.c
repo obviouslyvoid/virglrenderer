@@ -539,11 +539,157 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
 void
 vkr_device_memory_release(struct vkr_device_memory *mem)
 {
+   vkr_device_memory_clear_bar_mapping(mem);
    vkr_mtl_shm_free(mem->mtl_shm);
    if (mem->gbm_bo)
       vkr_gbm_bo_destroy(mem->gbm_bo);
    if (mem->udmabuf_fd >= 0)
       close(mem->udmabuf_fd);
+}
+
+bool
+vkr_device_memory_set_bar_mapping(struct vkr_device_memory *mem,
+                                  void *bar_ptr,
+                                  uint64_t size)
+{
+   if (!mem || !mem->device || !bar_ptr || !size)
+      return false;
+
+   struct vkr_device *dev = mem->device;
+   struct vn_device_proc_table *vk = &dev->proc_table;
+   VkDevice vk_dev = dev->base.handle.device;
+   const uint64_t map_size = size < mem->allocation_size ? size : mem->allocation_size;
+
+   mtx_lock(&dev->shadow_bar_mutex);
+
+   if (mem->is_shadow_bar) {
+      list_del(&mem->shadow_bar_head);
+      mem->is_shadow_bar = false;
+   }
+   if (mem->host_mapped_ptr) {
+      vk->UnmapMemory(vk_dev, mem->base.handle.device_memory);
+      mem->host_mapped_ptr = NULL;
+   }
+
+   mem->bar_ptr = bar_ptr;
+   mem->bar_size = map_size;
+
+   /* Fast zero-copy path: if no buffer/image is bound to this VkDeviceMemory yet,
+    * replace the host handle with a VK_EXT_external_memory_host import pointing
+    * directly at the static PCI BAR memfd slice (AMDGPU_GEM_USERPTR on sgpu).
+    */
+   if (!mem->bound && !mem->might_export &&
+       dev->physical_device->EXT_external_memory_host &&
+       dev->get_memory_host_pointer_properties &&
+       (((uintptr_t)bar_ptr & 4095u) == 0)) {
+      VkMemoryHostPointerPropertiesEXT hpp = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+      };
+      VkResult vr = dev->get_memory_host_pointer_properties(
+         vk_dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, bar_ptr, &hpp);
+      if (vr == VK_SUCCESS && hpp.memoryTypeBits != 0) {
+         uint32_t import_idx =
+            (hpp.memoryTypeBits & (1u << mem->memory_type_index))
+               ? mem->memory_type_index
+               : (uint32_t)__builtin_ctz(hpp.memoryTypeBits);
+         const size_t page_size = (size_t)getpagesize();
+         const uint64_t aligned_size =
+            (mem->allocation_size + page_size - 1) & ~(uint64_t)(page_size - 1);
+         if (aligned_size <= size) {
+            VkImportMemoryHostPointerInfoEXT imp = {
+               .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+               .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+               .pHostPointer = bar_ptr,
+            };
+            VkMemoryAllocateInfo ai = {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+               .pNext = &imp,
+               .allocationSize = aligned_size,
+               .memoryTypeIndex = import_idx,
+            };
+            VkDeviceMemory new_handle = VK_NULL_HANDLE;
+            vr = vk->AllocateMemory(vk_dev, &ai, NULL, &new_handle);
+            if (vr == VK_SUCCESS && new_handle != VK_NULL_HANDLE) {
+               vk->FreeMemory(vk_dev, mem->base.handle.device_memory, NULL);
+               mem->base.handle.device_memory = new_handle;
+               mem->is_hostptr_bar = true;
+               mtx_unlock(&dev->shadow_bar_mutex);
+               return true;
+            }
+         }
+      }
+   }
+
+   /* Fallback path: memory was already bound before MAP_BLOB or host-pointer import
+    * was declined. Map the native host VkDeviceMemory and mirror the BAR slice on
+    * queue submissions.
+    */
+   if (mem->property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+      void *mapped = NULL;
+      VkResult vr = vk->MapMemory(vk_dev, mem->base.handle.device_memory, 0,
+                                  mem->allocation_size, 0, &mapped);
+      if (vr == VK_SUCCESS && mapped) {
+         mem->host_mapped_ptr = mapped;
+         memcpy(mapped, bar_ptr, (size_t)map_size);
+         list_addtail(&mem->shadow_bar_head, &dev->shadow_bar_mems);
+         mem->is_shadow_bar = true;
+         mtx_unlock(&dev->shadow_bar_mutex);
+         return true;
+      }
+   }
+
+   mtx_unlock(&dev->shadow_bar_mutex);
+   return false;
+}
+
+void
+vkr_device_memory_clear_bar_mapping(struct vkr_device_memory *mem)
+{
+   if (!mem || !mem->device)
+      return;
+
+   struct vkr_device *dev = mem->device;
+   mtx_lock(&dev->shadow_bar_mutex);
+   if (mem->is_shadow_bar) {
+      list_del(&mem->shadow_bar_head);
+      mem->is_shadow_bar = false;
+   }
+   if (mem->host_mapped_ptr) {
+      dev->proc_table.UnmapMemory(dev->base.handle.device,
+                                  mem->base.handle.device_memory);
+      mem->host_mapped_ptr = NULL;
+   }
+   mem->bar_ptr = NULL;
+   mem->bar_size = 0;
+   mtx_unlock(&dev->shadow_bar_mutex);
+}
+
+void
+vkr_device_sync_shadow_bar_to_host(struct vkr_device *dev)
+{
+   if (!dev)
+      return;
+   mtx_lock(&dev->shadow_bar_mutex);
+   list_for_each_entry (struct vkr_device_memory, mem, &dev->shadow_bar_mems,
+                        shadow_bar_head) {
+      if (mem->bar_ptr && mem->host_mapped_ptr && mem->bar_size)
+         memcpy(mem->host_mapped_ptr, mem->bar_ptr, (size_t)mem->bar_size);
+   }
+   mtx_unlock(&dev->shadow_bar_mutex);
+}
+
+void
+vkr_device_sync_shadow_bar_to_guest(struct vkr_device *dev)
+{
+   if (!dev)
+      return;
+   mtx_lock(&dev->shadow_bar_mutex);
+   list_for_each_entry (struct vkr_device_memory, mem, &dev->shadow_bar_mems,
+                        shadow_bar_head) {
+      if (mem->bar_ptr && mem->host_mapped_ptr && mem->bar_size)
+         memcpy(mem->bar_ptr, mem->host_mapped_ptr, (size_t)mem->bar_size);
+   }
+   mtx_unlock(&dev->shadow_bar_mutex);
 }
 
 bool

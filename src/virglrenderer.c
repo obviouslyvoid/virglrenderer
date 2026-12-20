@@ -2475,6 +2475,18 @@ int virgl_renderer_resource_get_map_ptr(uint32_t res_handle, void **out_map, uin
    return 0;
 }
 
+int virgl_renderer_resource_set_bar_mapping(uint32_t res_handle, void *bar_ptr, uint64_t size)
+{
+   if (!bar_ptr || !size)
+      return -EINVAL;
+   return vkr_adapter_set_bar_mapping(res_handle, bar_ptr, size);
+}
+
+int virgl_renderer_resource_clear_bar_mapping(uint32_t res_handle)
+{
+   return vkr_adapter_clear_bar_mapping(res_handle);
+}
+
 /* Hand a context a dma-buf the GUEST allocated, for the blob it is about to be asked to
  * produce.  Takes ownership of fd on success; on failure the caller still owns it.
  *

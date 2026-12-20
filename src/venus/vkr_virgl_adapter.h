@@ -35,6 +35,12 @@ vkr_adapter_get_capset(void *capset);
 struct virgl_context *
 vkr_adapter_context_create(uint32_t ctx_id, size_t nlen, const char *name);
 
+int
+vkr_adapter_set_bar_mapping(uint32_t res_id, void *bar_ptr, uint64_t size);
+
+int
+vkr_adapter_clear_bar_mapping(uint32_t res_id);
+
 #else /* ENABLE_VENUS */
 
 #include "virgl_util.h"
@@ -68,6 +74,20 @@ vkr_adapter_context_create(UNUSED uint32_t ctx_id,
                            UNUSED const char *name)
 {
    return NULL;
+}
+
+static inline int
+vkr_adapter_set_bar_mapping(UNUSED uint32_t res_id,
+                            UNUSED void *bar_ptr,
+                            UNUSED uint64_t size)
+{
+   return -ENOTSUP;
+}
+
+static inline int
+vkr_adapter_clear_bar_mapping(UNUSED uint32_t res_id)
+{
+   return -ENOTSUP;
 }
 
 #endif /* ENABLE_VENUS */

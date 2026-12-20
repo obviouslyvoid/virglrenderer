@@ -136,6 +136,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
    ext_count += physical_dev->KHR_portability_subset;
    ext_count += physical_dev->KHR_external_memory_fd;
    ext_count += physical_dev->EXT_external_memory_dma_buf;
+   ext_count += physical_dev->EXT_external_memory_host;
    ext_count += physical_dev->KHR_external_fence_fd;
    if (ext_count > args->pCreateInfo->enabledExtensionCount) {
       exts = malloc(sizeof(*exts) * ext_count);
@@ -158,6 +159,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
          exts[ext_count++] = "VK_KHR_external_memory_fd";
       if (physical_dev->EXT_external_memory_dma_buf)
          exts[ext_count++] = "VK_EXT_external_memory_dma_buf";
+      if (physical_dev->EXT_external_memory_host)
+         exts[ext_count++] = "VK_EXT_external_memory_host";
       if (physical_dev->KHR_external_fence_fd)
          exts[ext_count++] = "VK_KHR_external_fence_fd";
 
@@ -188,6 +191,11 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
                               args->pCreateInfo->ppEnabledExtensionNames,
                               args->pCreateInfo->enabledExtensionCount);
 
+   if (physical_dev->EXT_external_memory_host)
+      dev->get_memory_host_pointer_properties =
+         (PFN_vkGetMemoryHostPointerPropertiesEXT)vk->GetDeviceProcAddr(
+            dev->base.handle.device, "vkGetMemoryHostPointerPropertiesEXT");
+
    if (physical_dev->EXT_external_memory_metal)
       dev->mtl_device =
          vkr_metal_get_device(dev->base.handle.device, vk->GetDeviceProcAddr);
@@ -208,6 +216,9 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
 
    mtx_init(&dev->object_mutex, mtx_plain);
    list_inithead(&dev->objects);
+
+   mtx_init(&dev->shadow_bar_mutex, mtx_plain);
+   list_inithead(&dev->shadow_bar_mems);
 
    list_add(&dev->base.track_head, &physical_dev->devices);
 

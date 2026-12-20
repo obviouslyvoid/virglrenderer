@@ -78,4 +78,10 @@ vkr_renderer_import_resource(uint32_t ctx_id,
 void
 vkr_renderer_destroy_resource(uint32_t ctx_id, uint32_t res_id);
 
+bool
+vkr_renderer_set_bar_mapping(uint32_t res_id, void *bar_ptr, uint64_t size);
+
+void
+vkr_renderer_clear_bar_mapping(uint32_t res_id);
+
 #endif /* VKR_RENDERER_H */
