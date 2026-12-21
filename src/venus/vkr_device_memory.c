@@ -729,21 +729,16 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
    /* a memory can only be exported once; we don't want two resources to point
     * to the same storage.
     */
-   if (mem->exported) {
-      virgl_error("vkr_device_memory_export_blob: mem already exported\n");
+   if (mem->exported)
       return false;
-   }
 
    uint32_t map_info = VIRGL_RENDERER_MAP_CACHE_NONE;
    if (blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE) {
       const bool visible = mem->property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
       const bool coherent = mem->property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
       const bool cached = mem->property_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-      if (!visible) {
-         virgl_error("vkr_device_memory_export_blob: mem not host-visible (flags=0x%x prop=0x%x)\n",
-                     blob_flags, mem->property_flags);
+      if (!visible)
          return false;
-      }
 
       /* XXX guessed */
       map_info = (coherent && cached) ? VIRGL_RENDERER_MAP_CACHE_CACHED
@@ -814,8 +809,6 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
          };
          return true;
       } else {
-         virgl_error("vkr_device_memory_export_blob: cross-device blob failed (dma_buf=%d opaque=%d static_bar=%d valid_fd=0x%x)\n",
-                     can_export_dma_buf, can_export_opaque, pkvm_static_bar, mem->valid_fd_types);
          return false;
       }
    } else if (can_export_dma_buf) {

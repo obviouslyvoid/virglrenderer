@@ -12583,7 +12583,8 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
        * packed color blobs with guest backing can use the existing explicit
        * transfer/Blt path; optimal/UBWC layouts must never be read as rows. */
       if (!virgl_egl_supports_dmabuf_import(egl) && res->iov && res->iov_count > 0 &&
-          args->modifier == 0 && args->plane_count == 1 && args->width && args->height &&
+          (args->modifier == 0 || args->modifier == DRM_FORMAT_MOD_INVALID) &&
+          args->plane_count == 1 && args->width && args->height &&
           (args->format == VIRGL_FORMAT_B8G8R8A8_UNORM ||
            args->format == VIRGL_FORMAT_B8G8R8X8_UNORM ||
            args->format == VIRGL_FORMAT_R8G8B8A8_UNORM ||
@@ -12593,7 +12594,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
             (uint64_t)(args->height - 1) * args->plane_strides[0] + row_bytes;
          if (row_bytes > args->plane_strides[0] || args->plane_strides[0] % 4 ||
              end > UINT32_MAX || (uint64_t)args->plane_strides[0] * args->height > UINT32_MAX ||
-             end > res->map_size ||
+             (res->map_size && end > res->map_size) ||
              end > vrend_get_iovec_size(res->iov, res->iov_count))
             return EINVAL;
          gr = (struct vrend_resource *)vrend_renderer_resource_create(&create_args, NULL);

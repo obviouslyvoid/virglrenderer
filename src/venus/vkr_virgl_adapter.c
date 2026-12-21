@@ -233,11 +233,6 @@ vkr_adapter_get_blob(struct virgl_context *vctx,
 {
    struct vkr_adapter_ctx *actx = to_adapter(vctx);
 
-   virgl_info("venus adapter: ctx %u get_blob res=%u blob_id=%llu size=%llu flags=0x%x "
-              "pending_fd=%d\n",
-              vctx->ctx_id, res_id, (unsigned long long)blob_id,
-              (unsigned long long)blob_size, blob_flags, actx->pending_guest_fd);
-
    /* guest-allocated blob: the parked udmabuf IS the memory */
    if (actx->pending_guest_fd >= 0) {
       const int fd = actx->pending_guest_fd;
@@ -316,8 +311,6 @@ vkr_adapter_set_guest_blob_fd(struct virgl_context *vctx, uint64_t blob_id, int 
       close(actx->pending_guest_fd);
    }
    actx->pending_guest_fd = fd;
-   virgl_info("venus adapter: ctx %u parked guest fd=%d blob_id=%llu\n", vctx->ctx_id, fd,
-              (unsigned long long)blob_id);
    return 0;
 }
 

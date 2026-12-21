@@ -1954,15 +1954,6 @@ static int vrend_decode_ctx_submit_cmd(struct virgl_context *ctx,
       if (!vrend_check_no_error(gdctx->grctx) && !ret)
          ret = EINVAL;
       if (ret) {
-         if (cmd != VIRGL_CCMD_CREATE_VIDEO_BUFFER &&
-             cmd != VIRGL_CCMD_CREATE_VIDEO_CODEC) {
-            static unsigned dispatch_err_count = 0;
-            if (dispatch_err_count < 32) {
-               dispatch_err_count++;
-               virgl_error("vrend: ctx=%d failed to dispatch %s (cmd=%u len=%u): %d\n",
-                           gdctx->base.ctx_id, vrend_get_comand_name(cmd), cmd, len, ret);
-            }
-         }
          vrend_printf("context %d failed to dispatch %s: %d\n",
                gdctx->base.ctx_id, vrend_get_comand_name(cmd), ret);
          if (ret == EINVAL)

@@ -2368,6 +2368,7 @@ int virgl_renderer_resource_create_blob(const struct virgl_renderer_resource_cre
          return -ENOMEM;
 
       res->map_info = VIRGL_RENDERER_MAP_CACHE_CACHED;
+      res->map_size = args->size;
       return 0;
    }
 
