@@ -279,6 +279,9 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
       return;
    }
 
+   const char *static_bar_env = getenv("CROSVM_PKVM_STATIC_BAR");
+   const bool pkvm_static_bar = static_bar_env && static_bar_env[0] == '1';
+
    uint32_t advertised_count = 0;
    for (uint32_t i = 0; i < count; i++) {
       VkExtensionProperties *props = &exts[i];
@@ -297,6 +300,15 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
          physical_dev->EXT_metal_objects = true;
       else if (!strcmp(props->extensionName, "VK_KHR_portability_subset"))
          physical_dev->KHR_portability_subset = true;
+
+      /* Under CROSVM_PKVM_STATIC_BAR=1, dma_buf export is stripped in vkr_device_memory.c
+       * and Android EGL cannot import Linux dma-bufs. Do not advertise dma_buf / modifier
+       * extensions to the guest so Wayland Vulkan WSI uses the compatible linear/shm path
+       * instead of exporting un-importable cross-device blobs to virgl2. */
+      if (pkvm_static_bar &&
+          (!strcmp(props->extensionName, "VK_EXT_external_memory_dma_buf") ||
+           !strcmp(props->extensionName, "VK_EXT_image_drm_format_modifier")))
+         continue;
 
       const uint32_t spec_ver = vkr_extension_get_spec_version(props->extensionName);
       if (spec_ver) {
