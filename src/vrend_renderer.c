@@ -8009,7 +8009,7 @@ static void vrend_resource_gbm_init(struct vrend_resource *gr, uint32_t format)
    gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
 
 #elif defined(__ANDROID__) && defined(HAVE_EPOXY_EGL_H)
-   if (egl && (gr->base.bind & (VIRGL_BIND_SCANOUT | VIRGL_BIND_SHARED)) &&
+   if (egl && (gr->base.bind & VIRGL_BIND_SCANOUT) &&
        gr->base.target == PIPE_TEXTURE_2D && gr->base.nr_samples == 0 &&
        gr->base.last_level == 0 && gr->base.depth0 == 1 &&
        gr->base.array_size == 1 && gr->base.width0 >= 64 && gr->base.height0 >= 64 &&
