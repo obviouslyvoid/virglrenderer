@@ -51,7 +51,9 @@ vkr_get_capset(void *capset, uint32_t flags)
       c->allow_vk_wait_syncs = 1;
       c->supports_multiple_timelines = 1;
 
-      c->use_guest_vram = (bool)(flags & VIRGL_RENDERER_USE_GUEST_VRAM);
+      const char *static_bar = getenv("CROSVM_PKVM_STATIC_BAR");
+      const bool pkvm_static_bar = static_bar && static_bar[0] == '1';
+      c->use_guest_vram = !pkvm_static_bar && (bool)(flags & VIRGL_RENDERER_USE_GUEST_VRAM);
    }
 
    return sizeof(*c);
