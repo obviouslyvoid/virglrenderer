@@ -318,6 +318,22 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    const char *static_bar_env = getenv("CROSVM_PKVM_STATIC_BAR");
    const bool pkvm_static_bar = static_bar_env && static_bar_env[0] == '1';
 
+   /* On Xclipse pKVM static BAR without dma_buf export, strip DMA_BUF_BIT_EXT from
+    * export_info so GTK4/Wayland/Zink cross-device vkAllocateMemory succeeds on host-visible
+    * memory instead of failing and triggering a fatal vkFreeMemory CS error. */
+   if (pkvm_static_bar && export_info && !physical_dev->is_dma_buf_fd_export_supported &&
+       (export_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
+      export_info->handleTypes &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+      if (export_info->handleTypes == 0) {
+         /* Unlink empty VkExportMemoryAllocateInfo from alloc_info->pNext chain. */
+         VkBaseInStructure *prev = vkr_find_prev_struct(
+            alloc_info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
+         if (prev)
+            prev->pNext = export_info->pNext;
+         export_info = NULL;
+      }
+   }
+
    if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info &&
        !(pkvm_static_bar && !export_info)) {
       /* An implementation can support dma_buf import along with opaque fd export/import.
@@ -713,7 +729,7 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
     * to the same storage.
     */
    if (mem->exported) {
-      vkr_log("mem has been exported");
+      virgl_error("vkr_device_memory_export_blob: mem already exported\n");
       return false;
    }
 
@@ -723,7 +739,8 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
       const bool coherent = mem->property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
       const bool cached = mem->property_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
       if (!visible) {
-         vkr_log("mem cannot support mappable blob");
+         virgl_error("vkr_device_memory_export_blob: mem not host-visible (flags=0x%x prop=0x%x)\n",
+                     blob_flags, mem->property_flags);
          return false;
       }
 
@@ -747,7 +764,6 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
    const char *static_bar_env = getenv("CROSVM_PKVM_STATIC_BAR");
    const bool pkvm_static_bar = static_bar_env && static_bar_env[0] == '1';
    if (pkvm_static_bar &&
-       !(blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE) &&
        !can_export_dma_buf && !can_export_opaque) {
       int fd = os_create_anonymous_file(getpagesize(), "vkr-static-bar");
       if (fd < 0) {
@@ -766,12 +782,41 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
    VkExternalMemoryHandleTypeFlagBits handle_type;
    struct virgl_resource_vulkan_info vulkan_info;
    if (blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE) {
-      if (!can_export_dma_buf) {
-         vkr_log("mem cannot export to dma_buf for cross device blob sharing");
+      if (can_export_dma_buf) {
+         fd_type = VIRGL_RESOURCE_FD_DMABUF;
+         handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+      } else if (can_export_opaque) {
+         fd_type = VIRGL_RESOURCE_FD_OPAQUE;
+         handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+         STATIC_ASSERT(sizeof(vulkan_info.device_uuid) == VK_UUID_SIZE);
+         STATIC_ASSERT(sizeof(vulkan_info.driver_uuid) == VK_UUID_SIZE);
+
+         const VkPhysicalDeviceIDProperties *id_props =
+            &mem->device->physical_device->id_properties;
+         memcpy(vulkan_info.device_uuid, id_props->deviceUUID, VK_UUID_SIZE);
+         memcpy(vulkan_info.driver_uuid, id_props->driverUUID, VK_UUID_SIZE);
+
+         vulkan_info.allocation_size = mem->allocation_size;
+         vulkan_info.memory_type_index = mem->memory_type_index;
+      } else if (pkvm_static_bar) {
+         int fd = os_create_anonymous_file(getpagesize(), "vkr-static-bar-xdev");
+         if (fd < 0) {
+            vkr_log("static-bar xdev placeholder shm creation failed (%s)", strerror(errno));
+            return false;
+         }
+         mem->exported = true;
+         *out_blob = (struct virgl_context_blob){
+            .type = VIRGL_RESOURCE_FD_SHM,
+            .u.fd = fd,
+            .map_info = map_info,
+         };
+         return true;
+      } else {
+         virgl_error("vkr_device_memory_export_blob: cross-device blob failed (dma_buf=%d opaque=%d static_bar=%d valid_fd=0x%x)\n",
+                     can_export_dma_buf, can_export_opaque, pkvm_static_bar, mem->valid_fd_types);
          return false;
       }
-      fd_type = VIRGL_RESOURCE_FD_DMABUF;
-      handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
    } else if (can_export_dma_buf) {
       /* prefer dmabuf for easier mapping? */
       fd_type = VIRGL_RESOURCE_FD_DMABUF;

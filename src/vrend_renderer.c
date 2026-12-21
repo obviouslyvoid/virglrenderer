@@ -8009,7 +8009,7 @@ static void vrend_resource_gbm_init(struct vrend_resource *gr, uint32_t format)
    gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
 
 #elif defined(__ANDROID__) && defined(HAVE_EPOXY_EGL_H)
-   if (egl && (gr->base.bind & VIRGL_BIND_SCANOUT) &&
+   if (egl && (gr->base.bind & (VIRGL_BIND_SCANOUT | VIRGL_BIND_SHARED)) &&
        gr->base.target == PIPE_TEXTURE_2D && gr->base.nr_samples == 0 &&
        gr->base.last_level == 0 && gr->base.depth0 == 1 &&
        gr->base.array_size == 1 && gr->base.width0 >= 64 && gr->base.height0 >= 64 &&
@@ -8018,20 +8018,18 @@ static void vrend_resource_gbm_init(struct vrend_resource *gr, uint32_t format)
       uint32_t fourcc = 0;
       switch (format) {
       case VIRGL_FORMAT_B8G8R8X8_UNORM:
-         ahb_fmt = 2; /* AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM */
-         fourcc = 0x34325258; /* DRM_FORMAT_XRGB8888 */
-         break;
+      case VIRGL_FORMAT_B8G8R8X8_SRGB:
       case VIRGL_FORMAT_R8G8B8X8_UNORM:
-         ahb_fmt = 2; /* AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM */
-         fourcc = 0x34324258; /* DRM_FORMAT_XBGR8888 */
+      case VIRGL_FORMAT_R8G8B8X8_SRGB:
+         ahb_fmt = 2; /* AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM (bytes: R,G,B,X) */
+         fourcc = 0x34324258; /* DRM_FORMAT_XBGR8888 (little-endian bytes: R,G,B,X) */
          break;
       case VIRGL_FORMAT_B8G8R8A8_UNORM:
-         ahb_fmt = 1; /* AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM */
-         fourcc = 0x34325241; /* DRM_FORMAT_ARGB8888 */
-         break;
+      case VIRGL_FORMAT_B8G8R8A8_SRGB:
       case VIRGL_FORMAT_R8G8B8A8_UNORM:
-         ahb_fmt = 1; /* AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM */
-         fourcc = 0x34324241; /* DRM_FORMAT_ABGR8888 */
+      case VIRGL_FORMAT_R8G8B8A8_SRGB:
+         ahb_fmt = 1; /* AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM (bytes: R,G,B,A) */
+         fourcc = 0x34324241; /* DRM_FORMAT_ABGR8888 (little-endian bytes: R,G,B,A) */
          break;
       default:
          break;
@@ -8042,8 +8040,9 @@ static void vrend_resource_gbm_init(struct vrend_resource *gr, uint32_t format)
             .height = gr->base.height0,
             .layers = 1,
             .format = ahb_fmt,
-            /* GPU_SAMPLED_IMAGE | GPU_FRAMEBUFFER | COMPOSER_OVERLAY */
-            .usage = (1ULL << 8) | (1ULL << 9) | (1ULL << 11),
+            /* CPU_READ_OFTEN forces linear layout (matches out_modifier = 0 on Exynos Gralloc) */
+            /* GPU_SAMPLED_IMAGE | GPU_FRAMEBUFFER | COMPOSER_OVERLAY | CPU_READ_OFTEN */
+            .usage = (1ULL << 1) | (1ULL << 8) | (1ULL << 9) | (1ULL << 11),
          };
          void *ahb = NULL;
          if (vrend_ahb_api.allocate(&desc, &ahb) == 0 && ahb) {
@@ -8051,8 +8050,9 @@ static void vrend_resource_gbm_init(struct vrend_resource *gr, uint32_t format)
             if (img) {
                vrend_ahb_desc actual = { 0 };
                vrend_ahb_api.describe(ahb, &actual);
+               uint32_t stride_px = actual.stride ? actual.stride : ((gr->base.width0 + 15u) & ~15u);
                gr->ahb = ahb;
-               gr->ahb_stride = actual.stride * 4;
+               gr->ahb_stride = stride_px * 4;
                gr->ahb_fourcc = fourcc;
                gr->egl_image = img;
                gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
