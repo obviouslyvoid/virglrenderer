@@ -318,12 +318,13 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    const char *static_bar_env = getenv("CROSVM_PKVM_STATIC_BAR");
    const bool pkvm_static_bar = static_bar_env && static_bar_env[0] == '1';
 
-   /* On Xclipse pKVM static BAR without dma_buf export, strip DMA_BUF_BIT_EXT from
-    * export_info so GTK4/Wayland/Zink cross-device vkAllocateMemory succeeds on host-visible
-    * memory instead of failing and triggering a fatal vkFreeMemory CS error. */
-   if (pkvm_static_bar && export_info && !physical_dev->is_dma_buf_fd_export_supported &&
-       (export_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
-      export_info->handleTypes &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+   /* Under CROSVM_PKVM_STATIC_BAR=1, pKVM cannot map host dma_buf/opaque_fd VM_PFNMAP
+    * memory into Stage-2. Strip DMA_BUF_BIT_EXT and OPAQUE_FD_BIT unconditionally so
+    * vkAllocateMemory allocates plain host-visible memory upgraded via
+    * VK_EXT_external_memory_host at RESOURCE_MAP_BLOB time. */
+   if (pkvm_static_bar && export_info) {
+      export_info->handleTypes &= ~(VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
+                                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT);
       if (export_info->handleTypes == 0) {
          /* Unlink empty VkExportMemoryAllocateInfo from alloc_info->pNext chain. */
          VkBaseInStructure *prev = vkr_find_prev_struct(
