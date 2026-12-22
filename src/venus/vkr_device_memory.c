@@ -315,6 +315,18 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    VkExportMemoryAllocateInfo local_export_info;
    VkImportMemoryMetalHandleInfoEXT local_metal_import;
 
+   /* a later import of the static BAR must keep these, or cannot replace the memory */
+   const VkMemoryAllocateFlagsInfo *flags_info =
+      vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
+   const VkMemoryDedicatedAllocateInfo *dedicated_info =
+      vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
+   const VkMemoryAllocateFlags alloc_flags = flags_info ? flags_info->flags : 0;
+   const uint32_t alloc_device_mask = flags_info ? flags_info->deviceMask : 0;
+   const bool no_reimport =
+      (alloc_flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) || res_info ||
+      (dedicated_info && (dedicated_info->image != VK_NULL_HANDLE ||
+                          dedicated_info->buffer != VK_NULL_HANDLE));
+
    const char *static_bar_env = getenv("CROSVM_PKVM_STATIC_BAR");
    const bool pkvm_static_bar = static_bar_env && static_bar_env[0] == '1';
 
@@ -459,6 +471,9 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    mem->mtl_shm = mtl_shm;
    mem->allocation_size = alloc_info->allocationSize;
    mem->memory_type_index = mem_type_index;
+   mem->no_reimport = no_reimport;
+   mem->alloc_flags = alloc_flags;
+   mem->alloc_device_mask = alloc_device_mask;
 }
 
 static void
@@ -470,7 +485,7 @@ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
    if (!mem)
       return;
 
-   vkr_device_memory_release(mem);
+   vkr_device_memory_release(dispatch->data, mem);
    vkr_device_memory_destroy_and_remove(dispatch->data, args);
 }
 
@@ -563,14 +578,204 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
 }
 
 void
-vkr_device_memory_release(struct vkr_device_memory *mem)
+vkr_device_memory_release(struct vkr_context *ctx, struct vkr_device_memory *mem)
 {
+   vkr_context_detach_device_memory(ctx, mem);
    vkr_device_memory_clear_bar_mapping(mem);
    vkr_mtl_shm_free(mem->mtl_shm);
    if (mem->gbm_bo)
       vkr_gbm_bo_destroy(mem->gbm_bo);
    if (mem->udmabuf_fd >= 0)
       close(mem->udmabuf_fd);
+}
+
+void
+vkr_device_memory_mark_bound(struct vkr_device_memory *mem)
+{
+   if (!mem || !mem->device)
+      return;
+
+   mtx_lock(&mem->device->shadow_bar_mutex);
+   mem->bound = true;
+   mtx_unlock(&mem->device->shadow_bar_mutex);
+}
+
+/* Allocations up to this size are captured before and published after larger ones. */
+#define VKR_SHADOW_CAPTURE_MAX_SIZE (64u * 1024)
+
+/* Copy to dst every word of src that differs from base, and update base to match. Words the
+ * other side changed are left alone.
+ */
+static void
+vkr_shadow_merge(void *restrict dst,
+                 const void *restrict src,
+                 void *restrict base,
+                 uint64_t size)
+{
+   const size_t block_size = 256;
+
+   for (uint64_t off = 0; off < size; off += block_size) {
+      const size_t len = size - off < block_size ? (size_t)(size - off) : block_size;
+      uint8_t *d = (uint8_t *)dst + off;
+      const uint8_t *s = (const uint8_t *)src + off;
+      uint8_t *b = (uint8_t *)base + off;
+
+      /* src may change while it is read: use a single copy for the compare and the store */
+      uint8_t tmp[256];
+      memcpy(tmp, s, len);
+      if (!memcmp(tmp, b, len))
+         continue;
+
+      for (size_t i = 0; i < len; i += sizeof(uint32_t)) {
+         const size_t n = len - i < sizeof(uint32_t) ? len - i : sizeof(uint32_t);
+         if (memcmp(tmp + i, b + i, n)) {
+            memcpy(d + i, tmp + i, n);
+            memcpy(b + i, tmp + i, n);
+         }
+      }
+   }
+}
+
+static void
+vkr_device_memory_sync_range(struct vkr_device_memory *mem, bool to_host)
+{
+   if (mem->property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+      return;
+
+   struct vn_device_proc_table *vk = &mem->device->proc_table;
+   const VkMappedMemoryRange range = {
+      .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+      .memory = mem->base.handle.device_memory,
+      .size = VK_WHOLE_SIZE,
+   };
+   if (to_host)
+      vk->FlushMappedMemoryRanges(mem->device->base.handle.device, 1, &range);
+   else
+      vk->InvalidateMappedMemoryRanges(mem->device->base.handle.device, 1, &range);
+}
+
+/* Must be called with shadow_bar_mutex held. */
+static void
+vkr_device_memory_clear_bar_mapping_locked(struct vkr_device_memory *mem)
+{
+   struct vkr_device *dev = mem->device;
+
+   if (mem->is_shadow_bar) {
+      list_del(&mem->shadow_bar_head);
+      mem->is_shadow_bar = false;
+   }
+   free(mem->shadow_base);
+   mem->shadow_base = NULL;
+   free(mem->shadow_capture);
+   mem->shadow_capture = NULL;
+   if (mem->host_mapped_ptr) {
+      dev->proc_table.UnmapMemory(dev->base.handle.device,
+                                  mem->base.handle.device_memory);
+      mem->host_mapped_ptr = NULL;
+   }
+   mem->bar_ptr = NULL;
+   mem->bar_size = 0;
+}
+
+/* Replace the host allocation with an import of the BAR slice itself. */
+static bool
+vkr_device_memory_import_bar(struct vkr_device_memory *mem, void *bar_ptr, uint64_t size)
+{
+   struct vkr_device *dev = mem->device;
+   struct vn_device_proc_table *vk = &dev->proc_table;
+   VkDevice vk_dev = dev->base.handle.device;
+
+   if (mem->bound || mem->no_reimport || mem->might_export ||
+       !dev->physical_device->EXT_external_memory_host ||
+       !dev->get_memory_host_pointer_properties || ((uintptr_t)bar_ptr & 4095u))
+      return false;
+
+   const uint64_t page_size = (uint64_t)getpagesize();
+   const uint64_t aligned_size = (mem->allocation_size + page_size - 1) & ~(page_size - 1);
+   if (aligned_size > size)
+      return false;
+
+   VkMemoryHostPointerPropertiesEXT props = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+   };
+   if (dev->get_memory_host_pointer_properties(
+          vk_dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, bar_ptr,
+          &props) != VK_SUCCESS ||
+       !props.memoryTypeBits)
+      return false;
+
+   const VkMemoryAllocateFlagsInfo flags_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+      .flags = mem->alloc_flags,
+      .deviceMask = mem->alloc_device_mask,
+   };
+   const VkImportMemoryHostPointerInfoEXT import_info = {
+      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+      .pNext = mem->alloc_flags ? &flags_info : NULL,
+      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+      .pHostPointer = bar_ptr,
+   };
+   const VkMemoryAllocateInfo alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &import_info,
+      .allocationSize = aligned_size,
+      .memoryTypeIndex = (props.memoryTypeBits & (1u << mem->memory_type_index))
+                            ? mem->memory_type_index
+                            : (uint32_t)__builtin_ctz(props.memoryTypeBits),
+   };
+   VkDeviceMemory imported = VK_NULL_HANDLE;
+   if (vk->AllocateMemory(vk_dev, &alloc_info, NULL, &imported) != VK_SUCCESS)
+      return false;
+
+   vk->FreeMemory(vk_dev, mem->base.handle.device_memory, NULL);
+   mem->base.handle.device_memory = imported;
+   mem->is_hostptr_bar = true;
+   return true;
+}
+
+/* Keep the host allocation and mirror it to and from the BAR slice. */
+static bool
+vkr_device_memory_shadow_bar(struct vkr_device_memory *mem)
+{
+   struct vkr_device *dev = mem->device;
+   struct vn_device_proc_table *vk = &dev->proc_table;
+
+   if (!(mem->property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+      return false;
+
+   mem->shadow_base = malloc((size_t)mem->bar_size);
+   if (!mem->shadow_base)
+      return false;
+   if (mem->bar_size <= VKR_SHADOW_CAPTURE_MAX_SIZE) {
+      mem->shadow_capture = malloc((size_t)mem->bar_size);
+      if (!mem->shadow_capture)
+         return false;
+   }
+
+   void *mapped = NULL;
+   if (vk->MapMemory(dev->base.handle.device, mem->base.handle.device_memory, 0,
+                     VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS ||
+       !mapped)
+      return false;
+   mem->host_mapped_ptr = mapped;
+
+   /* The guest has not seen the BAR slice yet, while the GPU may have used the memory. */
+   vkr_device_memory_sync_range(mem, false);
+   memcpy(mem->shadow_base, mapped, (size_t)mem->bar_size);
+   memcpy(mem->bar_ptr, mem->shadow_base, (size_t)mem->bar_size);
+
+   /* Sorted from large to small, and from new to old for the same size. */
+   struct list_head *pos = &dev->shadow_bar_mems;
+   list_for_each_entry (struct vkr_device_memory, it, &dev->shadow_bar_mems,
+                        shadow_bar_head) {
+      if (it->bar_size <= mem->bar_size) {
+         pos = &it->shadow_bar_head;
+         break;
+      }
+   }
+   list_addtail(&mem->shadow_bar_head, pos);
+   mem->is_shadow_bar = true;
+   return true;
 }
 
 bool
@@ -582,90 +787,26 @@ vkr_device_memory_set_bar_mapping(struct vkr_device_memory *mem,
       return false;
 
    struct vkr_device *dev = mem->device;
-   struct vn_device_proc_table *vk = &dev->proc_table;
-   VkDevice vk_dev = dev->base.handle.device;
-   const uint64_t map_size = size < mem->allocation_size ? size : mem->allocation_size;
 
    mtx_lock(&dev->shadow_bar_mutex);
 
-   if (mem->is_shadow_bar) {
-      list_del(&mem->shadow_bar_head);
-      mem->is_shadow_bar = false;
-   }
-   if (mem->host_mapped_ptr) {
-      vk->UnmapMemory(vk_dev, mem->base.handle.device_memory);
-      mem->host_mapped_ptr = NULL;
-   }
+   vkr_device_memory_clear_bar_mapping_locked(mem);
 
+   /* A recycled BAR slice still holds the data of its previous user. */
+   memset(bar_ptr, 0, (size_t)size);
    mem->bar_ptr = bar_ptr;
-   mem->bar_size = map_size;
+   mem->bar_size = size < mem->allocation_size ? size : mem->allocation_size;
 
-   /* Fast zero-copy path: if no buffer/image is bound to this VkDeviceMemory yet,
-    * replace the host handle with a VK_EXT_external_memory_host import pointing
-    * directly at the static PCI BAR memfd slice (AMDGPU_GEM_USERPTR on sgpu).
-    */
-   if (!mem->bound && !mem->might_export &&
-       dev->physical_device->EXT_external_memory_host &&
-       dev->get_memory_host_pointer_properties &&
-       (((uintptr_t)bar_ptr & 4095u) == 0)) {
-      VkMemoryHostPointerPropertiesEXT hpp = {
-         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
-      };
-      VkResult vr = dev->get_memory_host_pointer_properties(
-         vk_dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, bar_ptr, &hpp);
-      if (vr == VK_SUCCESS && hpp.memoryTypeBits != 0) {
-         uint32_t import_idx =
-            (hpp.memoryTypeBits & (1u << mem->memory_type_index))
-               ? mem->memory_type_index
-               : (uint32_t)__builtin_ctz(hpp.memoryTypeBits);
-         const size_t page_size = (size_t)getpagesize();
-         const uint64_t aligned_size =
-            (mem->allocation_size + page_size - 1) & ~(uint64_t)(page_size - 1);
-         if (aligned_size <= size) {
-            VkImportMemoryHostPointerInfoEXT imp = {
-               .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-               .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-               .pHostPointer = bar_ptr,
-            };
-            VkMemoryAllocateInfo ai = {
-               .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-               .pNext = &imp,
-               .allocationSize = aligned_size,
-               .memoryTypeIndex = import_idx,
-            };
-            VkDeviceMemory new_handle = VK_NULL_HANDLE;
-            vr = vk->AllocateMemory(vk_dev, &ai, NULL, &new_handle);
-            if (vr == VK_SUCCESS && new_handle != VK_NULL_HANDLE) {
-               vk->FreeMemory(vk_dev, mem->base.handle.device_memory, NULL);
-               mem->base.handle.device_memory = new_handle;
-               mem->is_hostptr_bar = true;
-               mtx_unlock(&dev->shadow_bar_mutex);
-               return true;
-            }
-         }
-      }
-   }
-
-   /* Fallback path: memory was already bound before MAP_BLOB or host-pointer import
-    * was declined. Map the native host VkDeviceMemory and mirror the BAR slice on
-    * queue submissions.
-    */
-   if (mem->property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
-      void *mapped = NULL;
-      VkResult vr = vk->MapMemory(vk_dev, mem->base.handle.device_memory, 0,
-                                  mem->allocation_size, 0, &mapped);
-      if (vr == VK_SUCCESS && mapped) {
-         mem->host_mapped_ptr = mapped;
-         memcpy(mapped, bar_ptr, (size_t)map_size);
-         list_addtail(&mem->shadow_bar_head, &dev->shadow_bar_mems);
-         mem->is_shadow_bar = true;
-         mtx_unlock(&dev->shadow_bar_mutex);
-         return true;
-      }
+   const bool ok = vkr_device_memory_import_bar(mem, bar_ptr, size) ||
+                   vkr_device_memory_shadow_bar(mem);
+   if (!ok) {
+      vkr_log("static BAR mapping failed: size=%" PRIu64 " props=0x%x", size,
+              mem->property_flags);
+      vkr_device_memory_clear_bar_mapping_locked(mem);
    }
 
    mtx_unlock(&dev->shadow_bar_mutex);
-   return false;
+   return ok;
 }
 
 void
@@ -674,32 +815,29 @@ vkr_device_memory_clear_bar_mapping(struct vkr_device_memory *mem)
    if (!mem || !mem->device)
       return;
 
-   struct vkr_device *dev = mem->device;
+   mtx_lock(&mem->device->shadow_bar_mutex);
+   vkr_device_memory_clear_bar_mapping_locked(mem);
+   mtx_unlock(&mem->device->shadow_bar_mutex);
+}
+
+bool
+vkr_device_has_shadow_bar(struct vkr_device *dev)
+{
    mtx_lock(&dev->shadow_bar_mutex);
-   if (mem->is_shadow_bar) {
-      list_del(&mem->shadow_bar_head);
-      mem->is_shadow_bar = false;
-   }
-   if (mem->host_mapped_ptr) {
-      dev->proc_table.UnmapMemory(dev->base.handle.device,
-                                  mem->base.handle.device_memory);
-      mem->host_mapped_ptr = NULL;
-   }
-   mem->bar_ptr = NULL;
-   mem->bar_size = 0;
+   const bool has_shadow = !list_is_empty(&dev->shadow_bar_mems);
    mtx_unlock(&dev->shadow_bar_mutex);
+   return has_shadow;
 }
 
 void
 vkr_device_sync_shadow_bar_to_host(struct vkr_device *dev)
 {
-   if (!dev)
-      return;
    mtx_lock(&dev->shadow_bar_mutex);
    list_for_each_entry (struct vkr_device_memory, mem, &dev->shadow_bar_mems,
                         shadow_bar_head) {
-      if (mem->bar_ptr && mem->host_mapped_ptr && mem->bar_size)
-         memcpy(mem->host_mapped_ptr, mem->bar_ptr, (size_t)mem->bar_size);
+      vkr_shadow_merge(mem->host_mapped_ptr, mem->bar_ptr, mem->shadow_base,
+                       mem->bar_size);
+      vkr_device_memory_sync_range(mem, true);
    }
    mtx_unlock(&dev->shadow_bar_mutex);
 }
@@ -707,13 +845,28 @@ vkr_device_sync_shadow_bar_to_host(struct vkr_device *dev)
 void
 vkr_device_sync_shadow_bar_to_guest(struct vkr_device *dev)
 {
-   if (!dev)
-      return;
+   /* Mesa's Venus driver polls feedback slots that the GPU writes after the results they
+    * announce. They live in small buffers created early on. Capture the small allocations
+    * first and publish them last, so that the guest never sees a slot before its results.
+    */
    mtx_lock(&dev->shadow_bar_mutex);
+   list_for_each_entry_rev (struct vkr_device_memory, mem, &dev->shadow_bar_mems,
+                            shadow_bar_head) {
+      if (!mem->shadow_capture)
+         break;
+      vkr_device_memory_sync_range(mem, false);
+      memcpy(mem->shadow_capture, mem->host_mapped_ptr, (size_t)mem->bar_size);
+      atomic_thread_fence(memory_order_seq_cst);
+   }
    list_for_each_entry (struct vkr_device_memory, mem, &dev->shadow_bar_mems,
                         shadow_bar_head) {
-      if (mem->bar_ptr && mem->host_mapped_ptr && mem->bar_size)
-         memcpy(mem->bar_ptr, mem->host_mapped_ptr, (size_t)mem->bar_size);
+      const void *src = mem->shadow_capture;
+      if (!src) {
+         vkr_device_memory_sync_range(mem, false);
+         src = mem->host_mapped_ptr;
+      }
+      vkr_shadow_merge(mem->bar_ptr, src, mem->shadow_base, mem->bar_size);
+      atomic_thread_fence(memory_order_seq_cst);
    }
    mtx_unlock(&dev->shadow_bar_mutex);
 }

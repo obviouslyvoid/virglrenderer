@@ -514,6 +514,13 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
    return true;
 }
 
+static struct vkr_resource *
+vkr_context_get_resource_locked(struct vkr_context *ctx, uint32_t res_id)
+{
+   const struct hash_entry *entry = _mesa_hash_table_search(ctx->resource_table, &res_id);
+   return entry ? entry->data : NULL;
+}
+
 static bool
 vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
                                                uint32_t res_id,
@@ -536,8 +543,16 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
     * - vkAllocateMemory for dma_buf import
     * - vkGetMemoryFdPropertiesKHR for dma_buf fd properties query
     */
+   /* A static BAR blob has no storage of its own until RESOURCE_MAP_BLOB, only a placeholder
+    * fd for the VMM. Do not track it as SHM, which would hide device_mem and let the guest
+    * use it as a ring or a stream.
+    */
+   const bool is_placeholder = blob.type == VIRGL_RESOURCE_FD_SHM && !mem->mtl_shm;
+   const enum virgl_resource_fd_type res_type =
+      is_placeholder ? VIRGL_RESOURCE_FD_INVALID : blob.type;
+
    int res_fd = -1;
-   if (mem->might_export) {
+   if (mem->might_export && !is_placeholder) {
       res_fd = os_dupfd_cloexec(blob.u.fd);
       if (res_fd < 0) {
          close(blob.u.fd);
@@ -545,7 +560,7 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
       }
    }
 
-   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, blob.type, res_fd,
+   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, res_type, res_fd,
                                              NULL)) {
       if (res_fd >= 0)
          close(res_fd);
@@ -553,9 +568,11 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
       return false;
    }
 
-   struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
+   mtx_lock(&ctx->resource_mutex);
+   struct vkr_resource *res = vkr_context_get_resource_locked(ctx, res_id);
    if (res)
       res->device_mem = mem;
+   mtx_unlock(&ctx->resource_mutex);
 
    *out_blob = blob;
 
@@ -599,11 +616,14 @@ vkr_context_set_bar_mapping(struct vkr_context *ctx,
                             void *bar_ptr,
                             uint64_t size)
 {
-   struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
-   if (!res)
-      return false;
+   bool ok = false;
 
-   if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
+   /* held throughout, so that a ring thread cannot free the device memory meanwhile */
+   mtx_lock(&ctx->resource_mutex);
+   struct vkr_resource *res = vkr_context_get_resource_locked(ctx, res_id);
+   if (res && res->device_mem) {
+      ok = vkr_device_memory_set_bar_mapping(res->device_mem, bar_ptr, size);
+   } else if (res && res->fd_type == VIRGL_RESOURCE_FD_SHM) {
       /* Zero recycled static-BAR SHM pages before the guest initializes a Venus ring
        * so head/status never carry stale values from an earlier context. */
       memset(bar_ptr, 0, (size_t)size);
@@ -614,24 +634,37 @@ vkr_context_set_bar_mapping(struct vkr_context *ctx,
       res->u.data = bar_ptr;
       res->size = (size_t)size;
       res->is_bar_mapped = true;
-      return true;
+      ok = true;
    }
+   mtx_unlock(&ctx->resource_mutex);
 
-   if (res->device_mem)
-      return vkr_device_memory_set_bar_mapping(res->device_mem, bar_ptr, size);
-
-   return false;
+   return ok;
 }
 
 void
 vkr_context_clear_bar_mapping(struct vkr_context *ctx, uint32_t res_id)
 {
-   struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
-   if (!res)
+   mtx_lock(&ctx->resource_mutex);
+   struct vkr_resource *res = vkr_context_get_resource_locked(ctx, res_id);
+   if (res && res->device_mem)
+      vkr_device_memory_clear_bar_mapping(res->device_mem);
+   mtx_unlock(&ctx->resource_mutex);
+}
+
+void
+vkr_context_detach_device_memory(struct vkr_context *ctx,
+                                 const struct vkr_device_memory *mem)
+{
+   if (!mem->exported)
       return;
 
-   if (res->device_mem)
-      vkr_device_memory_clear_bar_mapping(res->device_mem);
+   mtx_lock(&ctx->resource_mutex);
+   hash_table_foreach (ctx->resource_table, entry) {
+      struct vkr_resource *res = entry->data;
+      if (res->device_mem == mem)
+         res->device_mem = NULL;
+   }
+   mtx_unlock(&ctx->resource_mutex);
 }
 
 void

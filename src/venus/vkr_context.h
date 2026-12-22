@@ -159,6 +159,11 @@ vkr_context_set_bar_mapping(struct vkr_context *ctx,
 void
 vkr_context_clear_bar_mapping(struct vkr_context *ctx, uint32_t res_id);
 
+/* Drop every reference that the resource table holds to mem. */
+void
+vkr_context_detach_device_memory(struct vkr_context *ctx,
+                                 const struct vkr_device_memory *mem);
+
 static inline struct vkr_resource *
 vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)
 {

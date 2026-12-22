@@ -53,6 +53,7 @@ vkr_device_alloc_queue_sync(struct vkr_device *dev,
    }
 
    sync->device_lost = false;
+   sync->shadow_only = false;
    sync->flags = fence_flags;
    sync->ring_idx = ring_idx;
    sync->fence_id = fence_id;
@@ -72,15 +73,17 @@ static inline void
 vkr_queue_sync_retire(struct vkr_queue *queue, struct vkr_queue_sync *sync)
 {
    TRACE_FUNC();
-   queue->context->retire_fence(queue->context->ctx_id, sync->ring_idx, sync->fence_id);
+   if (!sync->shadow_only)
+      queue->context->retire_fence(queue->context->ctx_id, sync->ring_idx, sync->fence_id);
    vkr_device_free_queue_sync(queue->device, sync);
 }
 
-bool
-vkr_queue_sync_submit(struct vkr_queue *queue,
-                      uint32_t flags,
-                      uint32_t ring_idx,
-                      uint64_t fence_id)
+static bool
+vkr_queue_sync_submit_internal(struct vkr_queue *queue,
+                               uint32_t flags,
+                               uint32_t ring_idx,
+                               uint64_t fence_id,
+                               bool shadow_only)
 {
    TRACE_FUNC();
    struct vkr_device *dev = queue->device;
@@ -90,6 +93,7 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
       vkr_device_alloc_queue_sync(dev, flags, ring_idx, fence_id);
    if (!sync)
       return false;
+   sync->shadow_only = shadow_only;
 
    mtx_lock(&queue->vk_mutex);
    VkResult result = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
@@ -110,6 +114,25 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
    mtx_unlock(&queue->sync_thread.mutex);
 
    return true;
+}
+
+bool
+vkr_queue_sync_submit(struct vkr_queue *queue,
+                      uint32_t flags,
+                      uint32_t ring_idx,
+                      uint64_t fence_id)
+{
+   return vkr_queue_sync_submit_internal(queue, flags, ring_idx, fence_id, false);
+}
+
+/* Have the sync thread copy the results of the last submission to the guest. The guest may
+ * poll memory instead of asking for a fence, so this cannot rely on guest fences.
+ */
+static void
+vkr_queue_submit_shadow_sync(struct vkr_queue *queue)
+{
+   if (vkr_device_has_shadow_bar(queue->device))
+      vkr_queue_sync_submit_internal(queue, 0, 0, 0, true);
 }
 
 static void
@@ -181,6 +204,9 @@ vkr_queue_thread(void *arg)
          result = vk->WaitForFences(dev->base.handle.device, 1, &sync->fence, true,
                                     ns_per_sec * 3);
       }
+
+      if (result == VK_SUCCESS)
+         vkr_device_sync_shadow_bar_to_guest(dev);
 
       mtx_lock(&queue->sync_thread.mutex);
 
@@ -381,6 +407,9 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
    args->ret =
       vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
    mtx_unlock(&queue->vk_mutex);
+
+   if (args->ret == VK_SUCCESS)
+      vkr_queue_submit_shadow_sync(queue);
 }
 
 static void
@@ -390,6 +419,25 @@ vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispatch_context *dispatch,
    TRACE_FUNC();
    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
    struct vn_device_proc_table *vk = &queue->device->proc_table;
+
+   for (uint32_t i = 0; i < args->bindInfoCount; i++) {
+      const VkBindSparseInfo *info = &args->pBindInfo[i];
+      for (uint32_t j = 0; j < info->bufferBindCount; j++) {
+         for (uint32_t k = 0; k < info->pBufferBinds[j].bindCount; k++)
+            vkr_device_memory_mark_bound(
+               vkr_device_memory_from_handle(info->pBufferBinds[j].pBinds[k].memory));
+      }
+      for (uint32_t j = 0; j < info->imageOpaqueBindCount; j++) {
+         for (uint32_t k = 0; k < info->pImageOpaqueBinds[j].bindCount; k++)
+            vkr_device_memory_mark_bound(vkr_device_memory_from_handle(
+               info->pImageOpaqueBinds[j].pBinds[k].memory));
+      }
+      for (uint32_t j = 0; j < info->imageBindCount; j++) {
+         for (uint32_t k = 0; k < info->pImageBinds[j].bindCount; k++)
+            vkr_device_memory_mark_bound(
+               vkr_device_memory_from_handle(info->pImageBinds[j].pBinds[k].memory));
+      }
+   }
 
    vn_replace_vkQueueBindSparse_args_handle(args);
 
@@ -423,6 +471,9 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
    args->ret =
       vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
    mtx_unlock(&queue->vk_mutex);
+
+   if (args->ret == VK_SUCCESS)
+      vkr_queue_submit_shadow_sync(queue);
 }
 
 static void
@@ -459,6 +510,8 @@ vkr_dispatch_vkGetFenceStatus(UNUSED struct vn_dispatch_context *dispatch,
 
    vn_replace_vkGetFenceStatus_args_handle(args);
    args->ret = vk->GetFenceStatus(args->device, args->fence);
+   if (args->ret == VK_SUCCESS)
+      vkr_device_sync_shadow_bar_to_guest(dev);
 }
 
 static void
@@ -471,6 +524,8 @@ vkr_dispatch_vkWaitForFences(UNUSED struct vn_dispatch_context *dispatch,
    vn_replace_vkWaitForFences_args_handle(args);
    args->ret = vk->WaitForFences(args->device, args->fenceCount, args->pFences,
                                  args->waitAll, args->timeout);
+   if (args->ret == VK_SUCCESS)
+      vkr_device_sync_shadow_bar_to_guest(dev);
 }
 
 static void
@@ -522,6 +577,8 @@ vkr_dispatch_vkGetSemaphoreCounterValue(UNUSED struct vn_dispatch_context *dispa
 
    vn_replace_vkGetSemaphoreCounterValue_args_handle(args);
    args->ret = vk->GetSemaphoreCounterValue(args->device, args->semaphore, args->pValue);
+   if (args->ret == VK_SUCCESS)
+      vkr_device_sync_shadow_bar_to_guest(dev);
 }
 
 static void
@@ -533,6 +590,8 @@ vkr_dispatch_vkWaitSemaphores(UNUSED struct vn_dispatch_context *dispatch,
 
    vn_replace_vkWaitSemaphores_args_handle(args);
    args->ret = vk->WaitSemaphores(args->device, args->pWaitInfo, args->timeout);
+   if (args->ret == VK_SUCCESS)
+      vkr_device_sync_shadow_bar_to_guest(dev);
 }
 
 static void
@@ -623,6 +682,8 @@ vkr_dispatch_vkGetEventStatus(UNUSED struct vn_dispatch_context *dispatch,
 
    vn_replace_vkGetEventStatus_args_handle(args);
    args->ret = vk->GetEventStatus(args->device, args->event);
+   if (args->ret == VK_EVENT_SET)
+      vkr_device_sync_shadow_bar_to_guest(dev);
 }
 
 static void

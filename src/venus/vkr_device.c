@@ -244,6 +244,8 @@ vkr_device_object_destroy(struct vkr_context *ctx,
          vk->DestroyFence(device, obj->handle.fence, NULL);
          break;
       case VK_OBJECT_TYPE_DEVICE_MEMORY:
+         /* unmaps the memory, so it must come before the free */
+         vkr_device_memory_clear_bar_mapping((struct vkr_device_memory *)obj);
          vk->FreeMemory(device, obj->handle.device_memory, NULL);
          break;
       case VK_OBJECT_TYPE_BUFFER:
@@ -317,7 +319,7 @@ vkr_device_object_destroy(struct vkr_context *ctx,
    /* always cleanup vkr allocs */
    switch (obj->type) {
    case VK_OBJECT_TYPE_DEVICE_MEMORY:
-      vkr_device_memory_release((struct vkr_device_memory *)obj);
+      vkr_device_memory_release(ctx, (struct vkr_device_memory *)obj);
       break;
    case VK_OBJECT_TYPE_DESCRIPTOR_POOL:
       /* Destroying VkDescriptorPool frees all VkDescriptorSet allocated inside. */

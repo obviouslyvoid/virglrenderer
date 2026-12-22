@@ -12,6 +12,9 @@ struct vkr_queue_sync {
    VkFence fence;
    bool device_lost;
 
+   /* not a guest fence, only used to update shadow BAR mappings */
+   bool shadow_only;
+
    uint32_t flags;
    uint32_t ring_idx;
    uint64_t fence_id;
