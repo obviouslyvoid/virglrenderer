@@ -1041,7 +1041,8 @@ void vrend_report_context_error_internal(const char *fname, struct vrend_context
 {
    ctx->in_error = true;
    ctx->last_error = error;
-   vrend_printf("%s: context error reported %d \"%s\" %s %d\n", fname,
+   /* From here on every command of the context is refused: say why at a level that is shown. */
+   virgl_error("%s: context error reported %d \"%s\" %s %d\n", fname,
                 ctx->ctx_id, ctx->debug_name, vrend_ctx_error_strings[error],
                 value);
 }
