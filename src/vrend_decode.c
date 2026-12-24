@@ -1900,8 +1900,12 @@ static const vrend_decode_callback decode_table[VIRGL_MAX_COMMANDS] = {
 #else
    [VIRGL_CCMD_CREATE_VIDEO_CODEC] = vrend_unsupported,
    [VIRGL_CCMD_DESTROY_VIDEO_CODEC] = vrend_unsupported,
-   [VIRGL_CCMD_CREATE_VIDEO_BUFFER] = vrend_unsupported,
-   [VIRGL_CCMD_DESTROY_VIDEO_BUFFER] = vrend_unsupported,
+   /* Mesa creates video buffers without checking for video support, e.g. when
+    * GStreamer scans its VA-API plugins. The planes are ordinary resources and
+    * no codec can use the buffer, so there is nothing to do here. An error
+    * would make the whole context fail. */
+   [VIRGL_CCMD_CREATE_VIDEO_BUFFER] = vrend_decode_dummy,
+   [VIRGL_CCMD_DESTROY_VIDEO_BUFFER] = vrend_decode_dummy,
    [VIRGL_CCMD_BEGIN_FRAME] = vrend_unsupported,
    [VIRGL_CCMD_DECODE_MACROBLOCK] = vrend_unsupported,
    [VIRGL_CCMD_DECODE_BITSTREAM] = vrend_unsupported,
